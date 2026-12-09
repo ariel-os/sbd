@@ -42,11 +42,19 @@ targets:
         miso: P0_28
         mosi: P0_29
         sck: P0_27
-        devices:
-          - type: dummy
-            aliases: [device0]
-            cs: P0_30
-            drdy: P0_03
-          - type: dummy
-            aliases: [device1]
-            cs: P0_31
+
+    # DISCUSSION SKETCH (sbd i2c-device-sketch branch, not yet upstream):
+    # devices are top-level and reference their bus by alias, per
+    # https://pad.riot-os.org/Ariel-OS-sbd-design.
+    devices:
+      - type: dummy
+        aliases: [device0]
+        spi_bus: spi0
+        pins:
+          cs: P0_30
+          drdy: P0_03
+      - type: dummy
+        aliases: [device1]
+        spi_bus: spi0
+        pins:
+          cs: P0_31

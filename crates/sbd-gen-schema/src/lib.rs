@@ -1,5 +1,6 @@
 pub mod ariel;
 pub mod common;
+pub mod devices;
 pub mod i2c;
 pub mod riot;
 pub mod switches;
@@ -13,6 +14,7 @@ use serde_with::{KeyValueMap, serde_as};
 use crate::{
     ariel::{Ariel, ArielTargetExt},
     common::StringOrVecString,
+    devices::Device,
     i2c::I2cBus,
     riot::{Riot, RiotTargetExt},
     switches::{Button, Switch},
@@ -82,6 +84,11 @@ pub struct Target {
     pub uarts: Vec<Uart>,
     #[serde(default)]
     pub spi: Vec<SpiBus>,
+    /// Devices attached to a bus (currently SPI or I2C).
+    ///
+    /// DISCUSSION SKETCH: see [`crate::devices`].
+    #[serde(default)]
+    pub devices: Vec<Device>,
 }
 
 impl Target {
@@ -122,6 +129,12 @@ impl Target {
     #[must_use]
     pub fn has_host_facing_uart(&self) -> bool {
         self.uarts.iter().any(|u| u.host_facing)
+    }
+
+    /// Returns true if there are any top-level devices listed for this board.
+    #[must_use]
+    pub fn has_devices(&self) -> bool {
+        !self.devices.is_empty()
     }
 }
 
@@ -246,6 +259,10 @@ pub struct Uart {
     pub host_facing: bool,
 }
 
+/// Represents the MCU side of an SPI bus.
+///
+/// Devices on this bus are not nested here -- see [`crate::devices::Device`],
+/// which references a bus by its `aliases` entry.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpiBus {
@@ -254,20 +271,6 @@ pub struct SpiBus {
     pub miso: String,
     pub mosi: String,
     pub sck: String,
-    #[serde(default)]
-    pub devices: Vec<SpiDevice>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SpiDevice {
-    #[serde(rename = "type")]
-    pub type_: String,
-    #[serde(default)]
-    pub aliases: Vec<String>,
-    pub cs: String,
-    /// Optional interrupt/data-ready line from the device to the MCU.
-    pub drdy: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

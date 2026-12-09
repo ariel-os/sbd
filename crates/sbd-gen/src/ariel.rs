@@ -262,6 +262,7 @@ impl<'a> RenderTarget<'a> {
             || target.has_uarts()
             || target.has_i2c_bus()
             || target.has_spi_bus()
+            || target.has_devices()
             || target.has_buttons()
         {
             if target.has_leds() {
@@ -278,6 +279,12 @@ impl<'a> RenderTarget<'a> {
             }
             if target.has_spi_bus() {
                 pins.push_str(&self.render_spi_buses()?);
+            }
+            // DISCUSSION SKETCH: devices are top-level (not nested under their
+            // bus), so rendered once here after both bus kinds, rather than
+            // being triggered from within render_spi_buses/render_i2c_buses.
+            if target.has_devices() {
+                pins.push_str(&self.render_devices()?);
             }
             if target.has_uarts() {
                 pins.push_str(&self.render_uarts()?);
@@ -455,48 +462,6 @@ impl<'a> RenderTarget<'a> {
 
         code.push_str("];\n");
 
-        if spi_buses.iter().any(|bus| !bus.devices.is_empty()) {
-            code.push_str(&self.render_spi_devices()?);
-        }
-
-        Ok(code)
-    }
-
-    fn render_spi_devices(&mut self) -> Result<String> {
-        let spi_buses = &self.target.spi;
-        let mut code = String::new();
-
-        // Each device record carries the bus it hangs off of (`bus: SpiN`), since unlike leds,
-        // buttons, i2c buses, etc., SPI devices nest below a bus rather than being a flat list.
-        code.push_str("ariel_os_hal::define_spi_devices![\n");
-
-        for (n, bus) in spi_buses.iter().enumerate() {
-            for (m, device) in bus.devices.iter().enumerate() {
-                let device_name = format!("spi{n}_device{m}");
-
-                self.resources.claim(&device.cs, &device_name)?;
-
-                let drdy_string = if let Some(drdy) = &device.drdy {
-                    self.resources.claim(drdy, &device_name)?;
-                    format!("Some({drdy})")
-                } else {
-                    String::from("None")
-                };
-
-                let aliases_string = format_aliases(&device.aliases, &device_name)?;
-                let device_type = device.type_.replace(char::is_whitespace, "_");
-
-                writeln!(
-                    code,
-                    "{{ name: Spi{n}Device{m}, bus: Spi{n}, type_: {}, cs: {}, drdy: {}, aliases: [{}] }},",
-                    device_type, device.cs, drdy_string, aliases_string
-                )
-                .unwrap();
-            }
-        }
-
-        code.push_str("];\n");
-
         Ok(code)
     }
 
@@ -600,55 +565,106 @@ impl<'a> RenderTarget<'a> {
         }
         code.push_str("];\n");
 
-        // DISCUSSION SKETCH: not yet validated end-to-end, see sbd#134 follow-up.
-        if i2c_buses.iter().any(|bus| !bus.devices.is_empty()) {
-            code.push_str(&self.render_i2c_devices()?);
-        }
-
         Ok(code)
     }
 
-    /// DISCUSSION SKETCH: see the doc comment on [`sbd_gen_schema::i2c::I2cDevice`].
-    fn render_i2c_devices(&mut self) -> Result<String> {
-        let i2c_buses = &self.target.i2c;
-        let mut code = String::new();
-
-        code.push_str("ariel_os_hal::define_i2c_devices![\n");
-
-        for (n, bus) in i2c_buses.iter().enumerate() {
-            for (m, device) in bus.devices.iter().enumerate() {
-                let device_name = format!("i2c{n}_device{m}");
-
-                if let Some(enable) = &device.enable {
-                    self.resources.claim(enable, &device_name)?;
-                }
-                if let Some(interrupt) = &device.interrupt {
-                    self.resources.claim(interrupt, &device_name)?;
-                }
-
-                let enable_string = device
-                    .enable
-                    .as_ref()
-                    .map_or_else(|| "None".to_string(), |pin| format!("Some({pin})"));
-                let interrupt_string = device
-                    .interrupt
-                    .as_ref()
-                    .map_or_else(|| "None".to_string(), |pin| format!("Some({pin})"));
-
-                let aliases_string = format_aliases(&device.aliases, &device_name)?;
-                let device_type = device.type_.replace(char::is_whitespace, "_");
-
-                writeln!(
-                    code,
-                    "{{ name: I2c{n}Device{m}, bus: I2c{n}, type_: {}, address: {}, \
-                     enable: {}, interrupt: {}, aliases: [{}] }},",
-                    device_type, device.address, enable_string, interrupt_string, aliases_string
-                )
-                .unwrap();
+    /// DISCUSSION SKETCH: devices from the top-level `devices:` list (see
+    /// [`sbd_gen_schema::devices`]), not nested under their bus. Reflects
+    /// <https://pad.riot-os.org/Ariel-OS-sbd-design>; not yet validated
+    /// end-to-end -- see the sbd#134 follow-up discussion.
+    fn render_devices(&mut self) -> Result<String> {
+        // Map each bus alias to its generated Rust-facing name (SpiN/I2cN),
+        // since devices reference buses by alias, not by nesting under them.
+        let mut spi_bus_names: BTreeMap<&str, String> = BTreeMap::new();
+        for (n, bus) in self.target.spi.iter().enumerate() {
+            for alias in &bus.aliases {
+                spi_bus_names.insert(alias, format!("Spi{n}"));
+            }
+        }
+        let mut i2c_bus_names: BTreeMap<&str, String> = BTreeMap::new();
+        for (n, bus) in self.target.i2c.iter().enumerate() {
+            for alias in &bus.aliases {
+                i2c_bus_names.insert(alias, format!("I2c{n}"));
             }
         }
 
-        code.push_str("];\n");
+        let mut spi_code = String::new();
+        let mut i2c_code = String::new();
+
+        for (n, device) in self.target.devices.iter().enumerate() {
+            let device_name = format!("device{n}");
+            let device_type = device.type_.replace(char::is_whitespace, "_");
+            let aliases_string = format_aliases(&device.aliases, &device_name)?;
+
+            // Resolve this device's connection: direct spi_bus/i2c, or (if
+            // present) the first variant whose bus alias actually resolves --
+            // mirroring the existing "multiple possible peripherals, take the
+            // first and warn" convention used for UART/I2C peripheral choice.
+            let (spi_bus, i2c_conn) = if device.variants.is_empty() {
+                (device.spi_bus.as_deref(), device.i2c.as_ref())
+            } else {
+                if device.variants.len() > 1 {
+                    eprintln!(
+                        "warning: Multiple variants defined for device. Only the first will be processed."
+                    );
+                    eprintln!("Affected device: {device_name:?}");
+                }
+                let variant = &device.variants[0];
+                (variant.spi_bus.as_deref(), variant.i2c.as_ref())
+            };
+
+            let pins_string = format_kv_map(&device.pins);
+            let config_string = format_kv_map(&device.config);
+            for pin in device.pins.values() {
+                self.resources.claim(pin, &device_name)?;
+            }
+
+            if let Some(alias) = spi_bus {
+                let Some(bus) = spi_bus_names.get(alias) else {
+                    eprintln!(
+                        "warning: device {device_name:?} references unknown spi_bus {alias:?}; skipping"
+                    );
+                    continue;
+                };
+                writeln!(
+                    spi_code,
+                    "{{ name: Device{n}, bus: {bus}, type_: {device_type}, \
+                     pins: [{pins_string}], config: [{config_string}], aliases: [{aliases_string}] }},",
+                )
+                .unwrap();
+            } else if let Some(conn) = i2c_conn {
+                let Some(bus) = i2c_bus_names.get(conn.bus.as_str()) else {
+                    eprintln!(
+                        "warning: device {device_name:?} references unknown i2c bus {:?}; skipping",
+                        conn.bus
+                    );
+                    continue;
+                };
+                writeln!(
+                    i2c_code,
+                    "{{ name: Device{n}, bus: {bus}, type_: {device_type}, address: {}, \
+                     pins: [{pins_string}], config: [{config_string}], aliases: [{aliases_string}] }},",
+                    conn.address,
+                )
+                .unwrap();
+            } else {
+                eprintln!(
+                    "warning: device {device_name:?} has no spi_bus/i2c connection (and no usable variant); skipping"
+                );
+            }
+        }
+
+        let mut code = String::new();
+        if !spi_code.is_empty() {
+            code.push_str("ariel_os_hal::define_spi_devices![\n");
+            code.push_str(&spi_code);
+            code.push_str("];\n");
+        }
+        if !i2c_code.is_empty() {
+            code.push_str("ariel_os_hal::define_i2c_devices![\n");
+            code.push_str(&i2c_code);
+            code.push_str("];\n");
+        }
 
         Ok(code)
     }
@@ -755,6 +771,20 @@ fn format_aliases(aliases: &Vec<String>, name: &str) -> Result<String> {
     Ok(aliases_string)
 }
 
+/// Renders a `BTreeMap<String, String>` (e.g. a device's `pins`/`config`) as
+/// bracketed `key: value,` tokens, matching the bare-token convention used
+/// elsewhere in this file (e.g. pin names, colors).
+///
+/// DISCUSSION SKETCH: used by [`RenderTarget::render_devices`]; not an
+/// established convention elsewhere in this codebase yet.
+fn format_kv_map(map: &BTreeMap<String, String>) -> String {
+    let mut s = String::new();
+    for (key, value) in map {
+        write!(s, "{key}: {value}, ").unwrap();
+    }
+    s
+}
+
 #[cfg(test)]
 #[must_use]
 pub fn test_default_target() -> Target {
@@ -775,6 +805,7 @@ pub fn test_default_target() -> Target {
         uarts: vec![],
         quirks: vec![],
         i2c: vec![],
+        devices: vec![],
     }
 }
 
@@ -822,27 +853,13 @@ fn test_render_uarts() {
 
 #[test]
 fn test_render_spi_buses() {
-    use sbd_gen_schema::{SpiBus, SpiDevice};
+    use sbd_gen_schema::SpiBus;
 
     let spi = vec![SpiBus {
         aliases: vec!["spi0".to_string()],
         miso: "P0_28".to_owned(),
         mosi: "P0_29".to_owned(),
         sck: "P0_27".to_owned(),
-        devices: vec![
-            SpiDevice {
-                type_: "sensor foo".to_owned(),
-                aliases: vec![],
-                cs: "P0_30".to_owned(),
-                drdy: Some("P0_03".to_owned()),
-            },
-            SpiDevice {
-                type_: "flash".to_owned(),
-                aliases: vec!["ext_flash".to_string()],
-                cs: "P0_31".to_owned(),
-                drdy: None,
-            },
-        ],
     }];
 
     let target = Target {
@@ -858,94 +875,113 @@ fn test_render_spi_buses() {
         "ariel_os_hal::define_spi_buses![
 { name: Spi0, miso: P0_28, mosi: P0_29, sck: P0_27, aliases: [spi0,] },
 ];
-ariel_os_hal::define_spi_devices![
-{ name: Spi0Device0, bus: Spi0, type_: sensor_foo, cs: P0_30, drdy: Some(P0_03), aliases: [] },
-{ name: Spi0Device1, bus: Spi0, type_: flash, cs: P0_31, drdy: None, aliases: [ext_flash,] },
-];
 "
     );
 }
 
-// DISCUSSION SKETCH: `I2cDevice` is not yet validated end-to-end (see
-// sbd#134 follow-up). This test uses the two real-world examples the sketch
-// was built from: the ST B-L475E-IOT01A's onboard sensor bus, and the
-// nRF9160-DK's PCAL6408A I/O expander.
+// DISCUSSION SKETCH: devices are top-level (not nested under their bus),
+// reflecting https://pad.riot-os.org/Ariel-OS-sbd-design -- see the sbd#134
+// follow-up discussion. Not yet validated end-to-end.
+//
+// Uses three real-world examples: the pad's own Wiznet W5500 worked example
+// (SPI, with generic pins/config), and the two I2C boards the earlier
+// (nested) iteration of this sketch was built from -- the ST B-L475E-IOT01A's
+// onboard sensor bus, and the nRF9160-DK's PCAL6408A I/O expander.
 #[test]
-fn test_render_i2c_devices() {
-    use sbd_gen_schema::i2c::{I2cBus, I2cDevice};
+fn test_render_devices() {
+    use sbd_gen_schema::{
+        SpiBus,
+        devices::{Device, I2cConnection},
+        i2c::I2cBus,
+    };
+
+    let spi = vec![SpiBus {
+        aliases: vec!["WiznetSpi".to_string()],
+        miso: "GPIO12".to_owned(),
+        mosi: "GPIO11".to_owned(),
+        sck: "GPIO13".to_owned(),
+    }];
 
     let i2c = vec![
         I2cBus {
             scl_pin: "PB10".to_owned(),
             sda_pin: "PB11".to_owned(),
-            aliases: vec![],
+            aliases: vec!["SensorI2c".to_string()],
             possible_peripherals: vec!["I2C2".to_owned()],
-            devices: vec![
-                I2cDevice {
-                    type_: "hts221".to_owned(),
-                    aliases: vec!["humidity_temp".to_string()],
-                    address: "0x5F".to_owned(),
-                    interrupt: None,
-                    enable: None,
-                },
-                I2cDevice {
-                    type_: "lps22hb".to_owned(),
-                    aliases: vec!["barometer".to_string()],
-                    address: "0x5D".to_owned(),
-                    interrupt: None,
-                    enable: None,
-                },
-                I2cDevice {
-                    type_: "lis3mdl".to_owned(),
-                    aliases: vec!["magnetometer".to_string()],
-                    address: "0x1E".to_owned(),
-                    interrupt: None,
-                    enable: None,
-                },
-                I2cDevice {
-                    type_: "vl53l0x".to_owned(),
-                    aliases: vec!["tof".to_string()],
-                    address: "0x29".to_owned(),
-                    interrupt: None,
-                    enable: None,
-                },
-            ],
         },
         I2cBus {
             scl_pin: "P0_31".to_owned(),
             sda_pin: "P0_30".to_owned(),
-            aliases: vec![],
+            aliases: vec!["ExpanderI2c".to_string()],
             possible_peripherals: vec!["SERIAL0".to_owned(), "SERIAL1".to_owned()],
-            devices: vec![I2cDevice {
-                type_: "pcal6408a".to_owned(),
-                aliases: vec!["io_expander".to_string()],
+        },
+    ];
+
+    let devices = vec![
+        // The pad's own worked example.
+        Device {
+            type_: "wiznet_ethernet_mac_phy_spi".to_owned(),
+            aliases: vec!["eth".to_string()],
+            spi_bus: Some("WiznetSpi".to_owned()),
+            i2c: None,
+            variants: vec![],
+            pins: std::collections::BTreeMap::from([
+                ("cs".to_string(), "GPIO14".to_string()),
+                ("reset".to_string(), "GPIO9".to_string()),
+                ("int".to_string(), "GPIO10".to_string()),
+            ]),
+            config: std::collections::BTreeMap::from([(
+                "mac_address".to_string(),
+                "aa:bb:cc:dd:ee:ff".to_string(),
+            )]),
+            downstream_i2c_buses: vec![],
+        },
+        Device {
+            type_: "hts221".to_owned(),
+            aliases: vec!["humidity_temp".to_string()],
+            spi_bus: None,
+            i2c: Some(I2cConnection {
+                bus: "SensorI2c".to_owned(),
+                address: "0x5F".to_owned(),
+            }),
+            variants: vec![],
+            pins: std::collections::BTreeMap::new(),
+            config: std::collections::BTreeMap::new(),
+            downstream_i2c_buses: vec![],
+        },
+        Device {
+            type_: "pcal6408a".to_owned(),
+            aliases: vec!["io_expander".to_string()],
+            spi_bus: None,
+            i2c: Some(I2cConnection {
+                bus: "ExpanderI2c".to_owned(),
                 address: "0x20".to_owned(),
-                interrupt: None,
-                enable: Some("P0_14".to_owned()),
-            }],
+            }),
+            variants: vec![],
+            pins: std::collections::BTreeMap::from([("enable".to_string(), "P0_14".to_string())]),
+            config: std::collections::BTreeMap::new(),
+            downstream_i2c_buses: vec![],
         },
     ];
 
     let target = Target {
+        spi,
         i2c,
+        devices,
         ..test_default_target()
     };
 
     let mut render_target = RenderTarget::new(&target);
 
-    let rendered = render_target.render_i2c_buses().unwrap();
+    let rendered = render_target.render_devices().unwrap();
     assert_eq!(
         rendered,
-        "ariel_os_hal::define_i2c_buses![
-{ name: I2c0, peripheral: I2C2, sda: PB11, scl: PB10, aliases: [] },
-{ name: I2c1, peripheral: SERIAL0, sda: P0_30, scl: P0_31, aliases: [] },
+        "ariel_os_hal::define_spi_devices![
+{ name: Device0, bus: Spi0, type_: wiznet_ethernet_mac_phy_spi, pins: [cs: GPIO14, int: GPIO10, reset: GPIO9, ], config: [mac_address: aa:bb:cc:dd:ee:ff, ], aliases: [eth,] },
 ];
 ariel_os_hal::define_i2c_devices![
-{ name: I2c0Device0, bus: I2c0, type_: hts221, address: 0x5F, enable: None, interrupt: None, aliases: [humidity_temp,] },
-{ name: I2c0Device1, bus: I2c0, type_: lps22hb, address: 0x5D, enable: None, interrupt: None, aliases: [barometer,] },
-{ name: I2c0Device2, bus: I2c0, type_: lis3mdl, address: 0x1E, enable: None, interrupt: None, aliases: [magnetometer,] },
-{ name: I2c0Device3, bus: I2c0, type_: vl53l0x, address: 0x29, enable: None, interrupt: None, aliases: [tof,] },
-{ name: I2c1Device0, bus: I2c1, type_: pcal6408a, address: 0x20, enable: Some(P0_14), interrupt: None, aliases: [io_expander,] },
+{ name: Device1, bus: I2c0, type_: hts221, address: 0x5F, pins: [], config: [], aliases: [humidity_temp,] },
+{ name: Device2, bus: I2c1, type_: pcal6408a, address: 0x20, pins: [enable: P0_14, ], config: [], aliases: [io_expander,] },
 ];
 "
     );
