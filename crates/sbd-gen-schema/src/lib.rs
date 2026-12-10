@@ -32,6 +32,10 @@ const fn default_version() -> Version {
 /// In both cases, the schema version must be updated accordingly.
 #[must_use]
 pub const fn schema_version() -> Version {
+    // DECISION NEEDED (open question 4 on the devices PR): this hasn't been
+    // bumped for the devices: addition. I2C's own addition bumped
+    // 0.4.0->0.4.1 (additive, non-breaking) when it shipped; this is
+    // similarly additive.
     semver::Version::new(0, 5, 0)
 }
 

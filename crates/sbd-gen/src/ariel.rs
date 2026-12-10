@@ -568,10 +568,14 @@ impl<'a> RenderTarget<'a> {
         Ok(code)
     }
 
-    /// DISCUSSION SKETCH: devices from the top-level `devices:` list (see
-    /// [`sbd_gen_schema::devices`]), not nested under their bus. Reflects
-    /// <https://pad.riot-os.org/Ariel-OS-sbd-design>; not yet validated
-    /// end-to-end -- see the sbd#134 follow-up discussion.
+    /// Devices from the top-level `devices:` list (see
+    /// [`sbd_gen_schema::devices`]). Reflects
+    /// <https://pad.riot-os.org/Ariel-OS-sbd-design>.
+    ///
+    /// Implements decision 1 from the schema docs (pick the first
+    /// resolvable variant, warn on more than one) and does NOT yet
+    /// implement decision 6 (rejecting a device that sets both a direct
+    /// connection and `variants`).
     fn render_devices(&mut self) -> Result<String> {
         // Map each bus alias to its generated Rust-facing name (SpiN/I2cN),
         // since devices reference buses by alias, not by nesting under them.

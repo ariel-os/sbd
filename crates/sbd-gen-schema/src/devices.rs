@@ -1,11 +1,25 @@
 //! Top-level device definitions.
 //!
-//! DISCUSSION SKETCH: this module reflects the pattern sketched at
+//! This module reflects the pattern sketched at
 //! <https://pad.riot-os.org/Ariel-OS-sbd-design> -- devices are a flat,
 //! top-level list on [`crate::Target`] that reference their bus(es) by
-//! alias, rather than being nested under the bus itself (as an earlier
-//! iteration of this sketch, and the current `sbd` PR #134, both do).
-//! Not yet validated end-to-end; see the sbd#134 follow-up discussion.
+//! alias, rather than being nested under the bus itself.
+//!
+//! DECISIONS NEEDED before this is final (see the PR's Open Questions for
+//! full writeups):
+//! 1. `variants` resolution picks the first option and warns -- is that
+//!    an acceptable default for a *protocol*-level choice (not just a
+//!    same-protocol naming nuance, which is what that convention was
+//!    built for elsewhere in this schema)?
+//! 2. Devices visible from more than one target (shared-bus multi-core
+//!    boards) -- unaddressed, not attempted here.
+//! 3. I2C multiplexers (`downstream_i2c_buses`) -- parses, no codegen
+//!    effect. Keep as a placeholder, or pull the field until designed?
+//! 5. `pins`/`config` are untyped string maps -- stay fully generic, or
+//!    give a few well-known keys (`cs`) real fields?
+//! 6. `variants` and direct `spi_bus`/`i2c` aren't mutually exclusive at
+//!    the type level -- should be rejected at generation time if both
+//!    are set, regardless of how 1 is resolved.
 
 #![deny(missing_docs)]
 
@@ -25,14 +39,22 @@ pub struct Device {
     #[serde(default)]
     pub aliases: Vec<String>,
     /// Direct SPI wiring: the alias of the [`crate::SpiBus`] this device is
-    /// on. Mutually exclusive with `i2c` and `variants` (not enforced at
-    /// the type level yet).
+    /// on. See decision 6 in the module docs: mutually exclusive with `i2c`
+    /// and `variants` in practice, but not enforced yet.
     pub spi_bus: Option<String>,
-    /// Direct I2C wiring. Mutually exclusive with `spi_bus` and `variants`.
+    /// Direct I2C wiring. See decision 6 in the module docs: mutually
+    /// exclusive with `spi_bus` and `variants` in practice, but not
+    /// enforced yet.
     pub i2c: Option<I2cConnection>,
     /// Alternative wirings, for a device that could be attached via more
     /// than one protocol depending on the board (e.g. SPI or I2C). When
     /// present, `spi_bus`/`i2c` above are unused.
+    ///
+    /// See decision 1 in the module docs: codegen currently picks the
+    /// first variant that resolves and warns on more than one -- an open
+    /// question whether that's right for a protocol-level choice. See
+    /// also decision 6: this and `spi_bus`/`i2c` above aren't currently
+    /// validated as mutually exclusive.
     #[serde(default)]
     pub variants: Vec<DeviceVariant>,
     /// Extra pins beyond the bus connection itself (e.g. `cs`, `reset`,
@@ -40,16 +62,23 @@ pub struct Device {
     /// can apply generic handling (e.g. fold these into the `FooNPeripherals`
     /// struct)" -- rather than as named struct fields like the nested
     /// `SpiDevice.drdy` this supersedes.
+    ///
+    /// See decision 5 in the module docs: these are fully generic, untyped
+    /// string maps -- open question whether a few well-known keys (e.g.
+    /// `cs`) should instead be real, typed fields.
     #[serde(default)]
     pub pins: BTreeMap<String, String>,
     /// Opaque extra data, passed verbatim to the macro.
+    ///
+    /// See decision 5 in the module docs, same question as `pins` above.
     #[serde(default)]
     pub config: BTreeMap<String, String>,
     /// For devices that are themselves a bus host (e.g. an I2C
     /// multiplexer): the bus aliases it exposes downstream.
     ///
-    /// DISCUSSION SKETCH: schema-only, not yet wired into codegen -- modeling
-    /// multiplexers is one of the pad's own open questions.
+    /// Decision 3 in the module docs: this parses but has no codegen
+    /// effect yet. Open question whether that's an acceptable placeholder
+    /// or whether the field should be pulled until a real design exists.
     #[serde(default)]
     pub downstream_i2c_buses: Vec<String>,
 }
