@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 
 /// Represents the MCU side of I2C Bus.
 ///
-/// Notably I2C devices are currently absent from the schema.
+/// Devices on this bus are not nested here -- see [`crate::devices::Device`],
+/// which references a bus by its `aliases` entry.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct I2cBus {

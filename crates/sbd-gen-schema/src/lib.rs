@@ -1,5 +1,6 @@
 pub mod ariel;
 pub mod common;
+pub mod devices;
 pub mod i2c;
 pub mod riot;
 pub mod switches;
@@ -13,6 +14,7 @@ use serde_with::{KeyValueMap, serde_as};
 use crate::{
     ariel::{Ariel, ArielTargetExt},
     common::StringOrVecString,
+    devices::Device,
     i2c::I2cBus,
     riot::{Riot, RiotTargetExt},
     switches::{Button, Switch},
@@ -30,6 +32,9 @@ const fn default_version() -> Version {
 /// In both cases, the schema version must be updated accordingly.
 #[must_use]
 pub const fn schema_version() -> Version {
+    // Not yet bumped for the devices: addition below. I2C's own addition
+    // bumped 0.4.0->0.4.1 (additive, non-breaking); this is similarly
+    // additive.
     semver::Version::new(0, 5, 0)
 }
 
@@ -45,6 +50,26 @@ pub struct SbdFile {
     pub ariel: Option<Ariel>,
     pub riot: Option<Riot>,
     pub description: Option<String>,
+    /// Devices attached to a bus (currently SPI or I2C), declared once at
+    /// the file level rather than per [`Target`], keyed by
+    /// [`crate::devices::Device::name`] (same convention as `targets:`).
+    ///
+    /// This must be a keyed map, not a plain list: `sbd-gen` merges every
+    /// board's own YAML file into one `SbdFile` via a generic YAML-level
+    /// merge that only recurses into mappings, so each device needs a key
+    /// that's unique across the whole fleet for that merge to combine
+    /// (rather than silently overwrite) every board's devices.
+    ///
+    /// A device's bus reference (`spi_bus`/`i2c.bus`, directly or via
+    /// `variants`) is resolved independently against every target's bus
+    /// list, not just one: a target can see a device if (and only if) it
+    /// declares a bus whose alias matches the device's reference. This is
+    /// what lets a board with multiple MCUs sharing one physical bus (e.g.
+    /// two cores of one `SoC`, each with their own GPIO numbering for what is
+    /// electrically the same net) describe that bus's devices once instead
+    /// of once per target. See [`crate::devices`].
+    #[serde_as(as = "Option<KeyValueMap<_>>")]
+    pub devices: Option<Vec<Device>>,
 }
 
 #[serde_as]
@@ -53,6 +78,20 @@ pub struct SbdFile {
 pub struct Target {
     #[serde(rename = "$key$")]
     pub name: String,
+    /// Groups targets that are co-present on the same physical board (e.g.
+    /// the two cores of one `SoC`, or two separate chips soldered to one
+    /// PCB), so a [`crate::devices::Device`] can declare which board's
+    /// targets it's scoped to without being matched against an unrelated
+    /// board that happens to reuse the same bus alias (e.g. a generic
+    /// connector name like `QwiicI2c`).
+    ///
+    /// Defaults to this target's own `name` when omitted, which is
+    /// correct for the common case of a board with exactly one target and
+    /// needs no changes to any existing single-target board file. A board
+    /// with more than one target that wants [`SbdFile::devices`] shared
+    /// across them must set this explicitly (and identically) on each of
+    /// its targets. See [`Target::board`].
+    pub board: Option<String>,
     pub chip: String,
     pub description: Option<String>,
     pub include: Option<Vec<String>>,
@@ -80,9 +119,18 @@ pub struct Target {
     pub i2c: Vec<I2cBus>,
     #[serde(default)]
     pub uarts: Vec<Uart>,
+    #[serde(default)]
+    pub spi: Vec<SpiBus>,
 }
 
 impl Target {
+    /// This target's physical board grouping: the explicit `board:` field
+    /// if set, else its own `name`. See the field's doc comment.
+    #[must_use]
+    pub fn board(&self) -> &str {
+        self.board.as_deref().unwrap_or(&self.name)
+    }
+
     #[must_use]
     pub fn has_leds(&self) -> bool {
         !self.leds.is_empty()
@@ -102,6 +150,24 @@ impl Target {
     #[must_use]
     pub fn has_i2c_bus(&self) -> bool {
         !self.i2c.is_empty()
+    }
+
+    #[must_use]
+    pub fn has_spi_bus(&self) -> bool {
+        !self.spi.is_empty()
+    }
+
+    /// Returns the set of bus aliases this target exposes, across both SPI
+    /// and I2C. Used to resolve [`SbdFile::devices`] (declared at the file
+    /// level) against each target independently.
+    #[must_use]
+    pub fn bus_aliases(&self) -> BTreeSet<&str> {
+        self.spi
+            .iter()
+            .flat_map(|bus| bus.aliases.iter())
+            .chain(self.i2c.iter().flat_map(|bus| bus.aliases.iter()))
+            .map(String::as_str)
+            .collect()
     }
 
     /// Returns true if there are any UARTs listed for this board.
@@ -237,6 +303,28 @@ pub struct Uart {
     /// report debug or measurement data.
     #[serde(default)]
     pub host_facing: bool,
+}
+
+/// Represents the MCU side of an SPI bus.
+///
+/// Devices on this bus are not nested here -- see [`crate::devices::Device`],
+/// which references a bus by its `aliases` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpiBus {
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    pub miso: String,
+    pub mosi: String,
+    pub sck: String,
+    /// List of possible MCU SPI controller peripherals usable for this bus.
+    ///
+    /// See [`Uart::possible_peripherals`] for the full rationale: the pins
+    /// alone don't always determine which peripheral drives them, so this
+    /// lets the board declare every peripheral that's electrically valid,
+    /// deferring the actual pick to codegen.
+    #[serde(default)]
+    pub possible_peripherals: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

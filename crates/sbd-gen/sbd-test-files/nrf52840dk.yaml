@@ -36,3 +36,30 @@ targets:
       - pin: P0_25
         resistor: none
         active: low
+
+    spi:
+      - aliases: [ext_spi]
+        miso: P0_28
+        mosi: P0_29
+        sck: P0_27
+        possible_peripherals: [SPI3]
+
+# devices are declared once at the file level (sibling to `targets:`),
+# keyed by a fleet-unique name (same convention as `targets:`), and
+# reference their bus by alias.
+devices:
+  nrf52840dk-dummy0:
+    board: nrf52840dk
+    type: dummy
+    aliases: [dummy_sensor]
+    spi_bus: ext_spi
+    pins:
+      cs: P0_30
+      drdy: P0_03
+  nrf52840dk-dummy1:
+    board: nrf52840dk
+    type: dummy
+    aliases: [dummy_flash]
+    spi_bus: ext_spi
+    pins:
+      cs: P0_31
