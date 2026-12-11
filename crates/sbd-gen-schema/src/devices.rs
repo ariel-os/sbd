@@ -1,25 +1,26 @@
 //! Top-level device definitions.
 //!
-//! This module reflects the pattern sketched at
-//! <https://pad.riot-os.org/Ariel-OS-sbd-design> -- devices are a flat,
-//! top-level list on [`crate::Target`] that reference their bus(es) by
-//! alias, rather than being nested under the bus itself.
+//! Devices are declared once on [`crate::SbdFile`] (keyed by [`Device::name`],
+//! same convention as [`crate::Target`]) and reference their bus(es) by
+//! alias, rather than being nested under the bus itself. See
+//! [`crate::SbdFile::devices`] for how a device resolves to the target(s)
+//! that can see it, including the shared-bus, multi-core case.
 //!
-//! DECISIONS NEEDED before this is final (see the PR's Open Questions for
-//! full writeups):
-//! 1. `variants` resolution picks the first option and warns -- is that
-//!    an acceptable default for a *protocol*-level choice (not just a
-//!    same-protocol naming nuance, which is what that convention was
-//!    built for elsewhere in this schema)?
-//! 2. Devices visible from more than one target (shared-bus multi-core
-//!    boards) -- unaddressed, not attempted here.
-//! 3. I2C multiplexers (`downstream_i2c_buses`) -- parses, no codegen
-//!    effect. Keep as a placeholder, or pull the field until designed?
-//! 5. `pins`/`config` are untyped string maps -- stay fully generic, or
-//!    give a few well-known keys (`cs`) real fields?
-//! 6. `variants` and direct `spi_bus`/`i2c` aren't mutually exclusive at
-//!    the type level -- should be rejected at generation time if both
-//!    are set, regardless of how 1 is resolved.
+//! Nothing in the schema distinguishes which target is bus master vs. a
+//! peripheral/listener on a shared bus; assumed irrelevant to SPI
+//! (single-master per bus) and unaddressed for I2C multi-master.
+//!
+//! Open questions:
+//! - `variants` resolution picks the first option and warns. Is that an
+//!   acceptable default for a protocol-level choice (not just a
+//!   same-protocol naming nuance, which is what that convention was built
+//!   for elsewhere in this schema)?
+//! - I2C multiplexers (`downstream_i2c_buses`) parse but have no codegen
+//!   effect yet. Keep as a placeholder, or pull the field until designed?
+//! - `pins`/`config` are untyped string maps. Stay fully generic, or give a
+//!   few well-known keys (`cs`) real fields?
+//! - `variants` and a direct `spi_bus`/`i2c` aren't mutually exclusive at
+//!   the type level. Should be rejected at generation time if both are set.
 
 #![deny(missing_docs)]
 
@@ -31,6 +32,24 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Device {
+    /// This device's unique key in the file-level `devices:` map (same
+    /// convention as [`crate::Target::name`]). Must be unique across the
+    /// whole fleet, not just this board, since `sbd-gen` merges every
+    /// board's file into one `SbdFile` before resolving devices against
+    /// targets.
+    #[serde(rename = "$key$")]
+    pub name: String,
+    /// The physical board this device is scoped to -- must equal the
+    /// [`crate::Target::board`] of whichever target(s) should see it.
+    ///
+    /// Required (not inferred) because a device's bus reference (e.g.
+    /// `QwiicI2c`) is resolved against bus aliases across the *entire*
+    /// fleet once `sbd-gen` merges every board's file together, and
+    /// aliases naming a generic connector (`QwiicI2c`, `ArduinoI2c`) are
+    /// intentionally reused by unrelated boards. Without this, a device
+    /// would silently cross-wire onto any other board that happens to
+    /// share the same bus alias.
+    pub board: String,
     /// The device's type, e.g. a chip name like `wiznet_ethernet_mac_phy_spi`
     /// or `hts221`.
     #[serde(rename = "type")]
@@ -39,46 +58,43 @@ pub struct Device {
     #[serde(default)]
     pub aliases: Vec<String>,
     /// Direct SPI wiring: the alias of the [`crate::SpiBus`] this device is
-    /// on. See decision 6 in the module docs: mutually exclusive with `i2c`
-    /// and `variants` in practice, but not enforced yet.
+    /// on. Mutually exclusive with `i2c` and `variants` in practice, but
+    /// not enforced yet (see the module docs).
     pub spi_bus: Option<String>,
-    /// Direct I2C wiring. See decision 6 in the module docs: mutually
-    /// exclusive with `spi_bus` and `variants` in practice, but not
-    /// enforced yet.
+    /// Direct I2C wiring. Mutually exclusive with `spi_bus` and `variants`
+    /// in practice, but not enforced yet (see the module docs).
     pub i2c: Option<I2cConnection>,
     /// Alternative wirings, for a device that could be attached via more
     /// than one protocol depending on the board (e.g. SPI or I2C). When
     /// present, `spi_bus`/`i2c` above are unused.
     ///
-    /// See decision 1 in the module docs: codegen currently picks the
-    /// first variant that resolves and warns on more than one -- an open
-    /// question whether that's right for a protocol-level choice. See
-    /// also decision 6: this and `spi_bus`/`i2c` above aren't currently
-    /// validated as mutually exclusive.
+    /// Codegen currently picks the first variant that resolves and warns on
+    /// more than one; see the module docs for the open question on whether
+    /// that's right for a protocol-level choice. This and `spi_bus`/`i2c`
+    /// above also aren't currently validated as mutually exclusive.
     #[serde(default)]
     pub variants: Vec<DeviceVariant>,
     /// Extra pins beyond the bus connection itself (e.g. `cs`, `reset`,
-    /// `int`), applied generically -- the pad's own rationale is "so we
-    /// can apply generic handling (e.g. fold these into the `FooNPeripherals`
-    /// struct)" -- rather than as named struct fields like the nested
-    /// `SpiDevice.drdy` this supersedes.
+    /// `int`), applied generically so they can be folded into the
+    /// generated `FooNPeripherals` struct, rather than as named struct
+    /// fields like the nested `SpiDevice.drdy` this supersedes.
     ///
-    /// See decision 5 in the module docs: these are fully generic, untyped
-    /// string maps -- open question whether a few well-known keys (e.g.
-    /// `cs`) should instead be real, typed fields.
+    /// Fully generic, untyped string maps for now; see the module docs for
+    /// the open question on whether a few well-known keys (e.g. `cs`)
+    /// should instead be real, typed fields.
     #[serde(default)]
     pub pins: BTreeMap<String, String>,
     /// Opaque extra data, passed verbatim to the macro.
     ///
-    /// See decision 5 in the module docs, same question as `pins` above.
+    /// Same open question as `pins` above (see the module docs).
     #[serde(default)]
     pub config: BTreeMap<String, String>,
     /// For devices that are themselves a bus host (e.g. an I2C
     /// multiplexer): the bus aliases it exposes downstream.
     ///
-    /// Decision 3 in the module docs: this parses but has no codegen
-    /// effect yet. Open question whether that's an acceptable placeholder
-    /// or whether the field should be pulled until a real design exists.
+    /// Parses but has no codegen effect yet; see the module docs for the
+    /// open question on whether that's an acceptable placeholder or
+    /// whether the field should be pulled until a real design exists.
     #[serde(default)]
     pub downstream_i2c_buses: Vec<String>,
 }
