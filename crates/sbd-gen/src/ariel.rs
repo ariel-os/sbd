@@ -25,6 +25,14 @@ use sbd_gen_schema::{
     common::{StringOrVecString, TOrVecT},
 };
 
+// Keep in sync with the macros in ariel-os-hal's `define_peripherals.rs`.
+const RESERVED_ALIASES: &[&str] = &[
+    "LedPeripherals",
+    "ButtonPeripherals",
+    "HOST_FACING_UART",
+    "HOST_FACING_UART_2",
+];
+
 #[derive(argh::FromArgs, Debug)]
 #[argh(subcommand, name = "generate-ariel")]
 /// generate Ariel OS specific files
@@ -240,12 +248,17 @@ fn render_targets_dispatch(targets: &[Target]) -> String {
 struct RenderTarget<'a> {
     target: &'a Target,
     resources: Resources<'a>,
+    // Separate from `resources` so an LED on PA5 can still have `PA5` as an alias.
+    type_names: Resources<'a>,
 }
 
 impl<'a> RenderTarget<'a> {
     pub fn new(target: &'a Target) -> Self {
-        let resources = Resources::new(target);
-        Self { target, resources }
+        Self {
+            target,
+            resources: Resources::new(target),
+            type_names: Resources::new(target),
+        }
     }
 
     pub fn render_pins(&mut self) -> Result<String> {
@@ -295,7 +308,7 @@ impl<'a> RenderTarget<'a> {
             let active = to_ariel_level(&led.active);
             let color = led.color.replace(char::is_whitespace, "_");
 
-            let aliases_string = format_aliases(&led.aliases, &name)?;
+            let aliases_string = self.format_aliases(&led.aliases, &name)?;
 
             writeln!(
                 leds_rs,
@@ -316,20 +329,18 @@ impl<'a> RenderTarget<'a> {
         switches_rs.push_str("ariel_os_hal::define_switches![\n");
         for (n, switch) in switches.iter().enumerate() {
             let name = format!("switch{n}");
-            let mut all_pins: Vec<String> = vec![];
+            let all_pins = match &switch.pins {
+                StringOrVecString::String(pin) => std::slice::from_ref(pin),
+                StringOrVecString::VecString(pins) => pins.as_slice(),
+            };
             let mut pull_resistors = vec![];
             let mut activity_level = vec![];
 
-            match &switch.pins {
-                StringOrVecString::String(pin) => {
-                    self.resources.claim(pin, &name)?;
-                    all_pins.push(pin.clone());
-                }
-                StringOrVecString::VecString(pins) => {
-                    for pin in pins {
-                        self.resources.claim(pin, &name)?;
-                        all_pins.push(pin.clone());
-                    }
+            for pin in all_pins {
+                self.resources.claim(pin, &name)?;
+                if all_pins.len() > 1 {
+                    // `define_switch!` names the extra structs after the pins.
+                    self.type_names.claim(identifier_name(pin), &name)?;
                 }
             }
 
@@ -372,7 +383,7 @@ impl<'a> RenderTarget<'a> {
                 write!(pins_string, "pin: {pin}, pull: {pull}, active: {active},").unwrap();
             }
 
-            let aliases_string = format_aliases(&switch.aliases, &name)?;
+            let aliases_string = self.format_aliases(&switch.aliases, &name)?;
 
             writeln!(
                 switches_rs,
@@ -404,7 +415,7 @@ impl<'a> RenderTarget<'a> {
                 }
                 _ => {}
             }
-            let aliases_string = format_aliases(&button.aliases, &name)?;
+            let aliases_string = self.format_aliases(&button.aliases, &name)?;
 
             writeln!(
                 buttons_rs,
@@ -461,14 +472,15 @@ impl<'a> RenderTarget<'a> {
             // claiming uart "device" here
             self.resources.claim(device, &name)?;
 
+            let aliases_string = self.format_aliases(&uart.aliases, &name)?;
             // Deferring to a macro so that any actual logic in there is handled in the OS where it
             // belongs; this merely processes the data into a format usable there.
             // Note: the name of the uart is not used because rust requires type names to
             // be UpperCamelCase.
             writeln!(
                 code,
-                "{{ name: Uart{}, device: {}, tx: {}, rx: {}, host_facing: {} }},",
-                n, device, uart.tx_pin, uart.rx_pin, uart.host_facing
+                "{{ name: Uart{}, device: {}, tx: {}, rx: {}, host_facing: {}, aliases: [{}] }},",
+                n, device, uart.tx_pin, uart.rx_pin, uart.host_facing, aliases_string
             )
             .unwrap();
         }
@@ -507,7 +519,7 @@ impl<'a> RenderTarget<'a> {
             // claiming i2C peripheral here
             self.resources.claim(peri, &bus_name)?;
 
-            let aliases_string = format_aliases(&bus.aliases, &bus_name)?;
+            let aliases_string = self.format_aliases(&bus.aliases, &bus_name)?;
             // Note: the name of the i2c bus is not used directly here because rust requires
             // type names to be UpperCamelCase.
             writeln!(
@@ -520,6 +532,29 @@ impl<'a> RenderTarget<'a> {
         code.push_str("];\n");
 
         Ok(code)
+    }
+
+    fn format_aliases(&mut self, aliases: &'a [String], name: &str) -> Result<String> {
+        let mut aliases_string = String::new();
+        for alias in aliases {
+            // `syn` skips whitespace and comments and doesn't treat `gen` as a keyword.
+            if alias == "gen" || !syn::parse_str::<syn::Ident>(alias).is_ok_and(|id| id == alias) {
+                return Err(anyhow!(
+                    "expected a single Rust identifier for the alias of {name}, got `{alias}`"
+                ));
+            }
+            // `r#CON0` clashes with `CON0`, but we can't just drop the `r#` from `r#type`.
+            let ident = identifier_name(alias);
+            if RESERVED_ALIASES.contains(&ident) || is_generated_name(ident) {
+                return Err(anyhow!(
+                    "`{alias}` is reserved and cannot be used as an alias for {name}"
+                ));
+            }
+            self.type_names.claim(ident, name)?;
+            aliases_string.push_str(alias);
+            aliases_string.push(',');
+        }
+        Ok(aliases_string)
     }
 }
 
@@ -610,18 +645,13 @@ fn to_ariel_level(res: &PinActive) -> String {
     }
 }
 
-fn format_aliases(aliases: &Vec<String>, name: &str) -> Result<String> {
-    let mut aliases_string = String::new();
-    for alias in aliases {
-        if alias.contains(char::is_whitespace) {
-            return Err(anyhow!(
-                "Aliases cannot contain whitespaces. Using {alias} as an alias for {name} is forbidden"
-            ));
-        }
-        aliases_string.push_str(alias);
-        aliases_string.push(',');
-    }
-    Ok(aliases_string)
+fn identifier_name(ident: &str) -> &str {
+    ident.strip_prefix("r#").unwrap_or(ident)
+}
+
+// Reserve `Led1` up front so adding a second LED won't break an existing alias.
+fn is_generated_name(alias: &str) -> bool {
+    lazy_regex::regex_is_match!(r"^(Led|Switch|Button|I2c|Uart)(0|[1-9][0-9]*)$", alias)
 }
 
 #[cfg(test)]
@@ -681,8 +711,8 @@ fn test_render_uarts() {
     assert_eq!(
         rendered,
         "ariel_os_hal::define_uarts![
-{ name: Uart0, device: UART2, tx: PC99, rx: PA08, host_facing: false },
-{ name: Uart1, device: UART1, tx: P1_23, rx: P0_04, host_facing: true },
+{ name: Uart0, device: UART2, tx: PC99, rx: PA08, host_facing: false, aliases: [CON0,] },
+{ name: Uart1, device: UART1, tx: P1_23, rx: P0_04, host_facing: true, aliases: [VCOM,] },
 ];
 "
     );
@@ -756,8 +786,183 @@ fn test_render_buttons_failure_conflict_resistor_active_level() {
 }
 
 #[test]
-fn test_format_alias_failure() {
-    let aliases = vec!["Test 1".to_string()];
+fn test_alias_must_be_one_rust_identifier() {
+    let target = test_default_target();
+    for alias in [
+        "",
+        "Test 1",
+        " Test",
+        "CON-0",
+        "CON0,Led0",
+        "CON0/**/",
+        "0CON",
+        "_",
+        "type",
+        "gen",
+    ] {
+        let aliases = [alias.to_owned()];
+        let error = RenderTarget::new(&target)
+            .format_aliases(&aliases, "led0")
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("expected a single Rust identifier for the alias of led0, got `{alias}`")
+        );
+    }
+}
 
-    assert!(format_aliases(&aliases, "").is_err());
+#[test]
+fn test_render_pins_failure_duplicate_alias() {
+    use sbd_gen_schema::{Uart, switches::Button};
+
+    let buttons = vec![Button {
+        aliases: vec!["CON0".to_string()],
+        pin: "P0".to_string(),
+        resistor: PullResistor::PullUp,
+        active: PinActive::Low,
+    }];
+    let uarts = vec![Uart {
+        aliases: vec!["CON0".to_string()],
+        rx_pin: "P1".to_owned(),
+        tx_pin: "P2".to_owned(),
+        cts_pin: None,
+        rts_pin: None,
+        possible_peripherals: vec!["UART0".to_owned()],
+        host_facing: false,
+    }];
+
+    let target = Target {
+        buttons,
+        uarts,
+        ..test_default_target()
+    };
+
+    let mut render_target = RenderTarget::new(&target);
+
+    let error = render_target.render_pins().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "`uart0` wants to claim `CON0` but that is already used by `button0`"
+    );
+}
+
+#[test]
+fn test_render_pins_failure_reserved_alias() {
+    use sbd_gen_schema::Uart;
+
+    for alias in [
+        "HOST_FACING_UART",
+        "HOST_FACING_UART_2",
+        "LedPeripherals",
+        "ButtonPeripherals",
+        "r#HOST_FACING_UART",
+    ] {
+        let uarts = vec![Uart {
+            aliases: vec![alias.to_owned()],
+            rx_pin: "P1".to_owned(),
+            tx_pin: "P2".to_owned(),
+            cts_pin: None,
+            rts_pin: None,
+            possible_peripherals: vec!["UART0".to_owned()],
+            host_facing: true,
+        }];
+
+        let target = Target {
+            uarts,
+            ..test_default_target()
+        };
+
+        let mut render_target = RenderTarget::new(&target);
+
+        let error = render_target.render_pins().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("`{alias}` is reserved and cannot be used as an alias for uart0")
+        );
+    }
+}
+
+#[test]
+fn test_format_alias_failure_generated_name() {
+    let target = test_default_target();
+    for alias in ["Led0", "Switch1", "Button2", "I2c3", "Uart10", "r#Led0"] {
+        let aliases = [alias.to_owned()];
+        assert!(
+            RenderTarget::new(&target)
+                .format_aliases(&aliases, "led0")
+                .is_err(),
+            "accepted reserved alias `{alias}`"
+        );
+    }
+}
+
+#[test]
+fn test_format_alias_similar_to_generated_name() {
+    let aliases = [
+        "Uart",
+        "UartA",
+        "Uart0Debug",
+        "LED0",
+        "ArduinoI2c",
+        "Led01",
+        "Uart00",
+        "r#type",
+    ]
+    .map(String::from);
+    let target = test_default_target();
+    let mut render_target = RenderTarget::new(&target);
+
+    assert_eq!(
+        render_target.format_aliases(&aliases, "uart0").unwrap(),
+        "Uart,UartA,Uart0Debug,LED0,ArduinoI2c,Led01,Uart00,r#type,"
+    );
+}
+
+#[test]
+fn test_raw_and_plain_aliases_collide() {
+    let target = test_default_target();
+    for pair in [["CON0", "r#CON0"], ["r#CON0", "CON0"]] {
+        let aliases = pair.map(String::from);
+        let error = RenderTarget::new(&target)
+            .format_aliases(&aliases, "uart0")
+            .unwrap_err();
+        assert!(error.to_string().contains("already used by `uart0`"));
+    }
+}
+
+#[test]
+fn test_only_multi_pin_switches_reserve_pin_names() {
+    use sbd_gen_schema::{Led, switches::Switch};
+
+    let mut target = Target {
+        leds: vec![Led {
+            pin: "P0".into(),
+            color: "red".into(),
+            active: PinActive::High,
+            aliases: vec!["P0".into(), "P1".into()],
+        }],
+        switches: vec![Switch {
+            pins: StringOrVecString::VecString(vec!["P1".into()]),
+            resistors: TOrVecT::T(PullResistor::None),
+            active: TOrVecT::T(PinActive::Low),
+            aliases: vec![],
+        }],
+        ..test_default_target()
+    };
+    RenderTarget::new(&target).render_pins().unwrap();
+
+    let switch = &mut target.switches[0];
+    switch.pins.push("P2".into());
+    switch.resistors.push(PullResistor::None);
+    switch.active.push(PinActive::Low);
+    let error = RenderTarget::new(&target).render_pins().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "`switch0` wants to claim `P1` but that is already used by `led0`"
+    );
+
+    target.leds[0].aliases.clear();
+    target.switches[0].aliases.push("r#P2".into());
+    let error = RenderTarget::new(&target).render_pins().unwrap_err();
+    assert!(error.to_string().contains("already used by `switch0`"));
 }
